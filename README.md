@@ -115,6 +115,10 @@ Before changing an RPM limit, the component reads all related limits from the co
 
 ### How changes reach the fan coil
 
+**Optimistic updates are enabled by default.** Once the controller has supplied an initial reading, setting a temperature, fan program, season, standby, panel lock or numeric value immediately publishes the request to Home Assistant. The physical change still takes time. Climate action, measured temperatures, motor speed commands, valve outputs and diagnostics follow controller replies.
+
+The next read corrects a value rounded by the controller. A rejected command rolls the affected controls back to the last known readings and schedules a fresh poll. If verification of an extended setting times out, the setting becomes unavailable until its next valid reading. Automations listening for changes can observe both a request and its correction. Set `optimistic: false` under the climate entry for confirmed readings only.
+
 The component uses single-register reads (FC03) and writes (FC06). A setpoint change writes only register 231. Before changing the program, lock or standby, it reads register 201 and replaces only the requested bits. A concurrent front-panel change between read and write can still race with the command.
 
 Each extended setting must return a valid value before it accepts commands. After a write the integration reads back the setting, so the displayed value reflects any rounding by the board. A failed command or verification cancels queued writes. A missing optional diagnostic is retried on its next turn without interrupting the thermostat.
@@ -128,9 +132,10 @@ python -m pip install esphome==2026.12.2
 esphome compile tests/nodemcuv2.yaml
 python tests/test_modbus.py
 python tests/test_extended.py
+python tests/test_optimistic.py
 ```
 
-The [NodeMCU fixture](tests/nodemcuv2.yaml) contains dummy credentials and a documentation-only network. **Do not flash the fixture.** The [core](tests/test_modbus.py) and [extended](tests/test_extended.py) host tests require Linux or macOS and a C++20 compiler. They connect the real ESPHome component to a simulated RTU device through a temporary pseudo-terminal. The tests check frame order, fault decoding, simultaneous alarms, filter timing, signed probe calibration, invalid limits, rejected writes, lost replies, overlapping commands, reserved bits and readback after a controller rounds a setting.
+The [NodeMCU fixture](tests/nodemcuv2.yaml) contains dummy credentials and a documentation-only network. **Do not flash the fixture.** The [core](tests/test_modbus.py), [extended](tests/test_extended.py) and [optimistic](tests/test_optimistic.py) host tests require Linux or macOS and a C++20 compiler. They connect the real ESPHome component to a simulated RTU device through a temporary pseudo-terminal. The tests check frame order, fault decoding, simultaneous alarms, filter timing, signed probe calibration, invalid limits, rejected writes, lost replies, overlapping commands, reserved bits, immediate state publication, rollback after a rejection and readback after a controller rounds a setting.
 
 [GitHub Actions](.github/workflows/test.yml) compiles for ESPHome 2026.9.0, 2026.12.2 and the latest stable package on pushes, pull requests and a monthly schedule. The simulator runs on 2026.12.2.
 

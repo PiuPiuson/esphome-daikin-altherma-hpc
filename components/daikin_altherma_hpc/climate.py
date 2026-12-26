@@ -5,6 +5,7 @@ from esphome.components import climate, modbus, number, sensor, switch
 from esphome.const import (
     CONF_ADDRESS,
     CONF_NAME,
+    CONF_OPTIMISTIC,
     DEVICE_CLASS_TEMPERATURE,
     ENTITY_CATEGORY_CONFIG,
     ENTITY_CATEGORY_DIAGNOSTIC,
@@ -51,6 +52,7 @@ CONFIG_SCHEMA = (
     climate.climate_schema(DaikinAlthermaHPC)
     .extend(
         {
+            cv.Optional(CONF_OPTIMISTIC, default=True): cv.boolean,
             cv.Optional(CONF_EXTENDED, default=True): validate_extended,
             # ------------ SENSORS --------------
             cv.Optional(
@@ -151,4 +153,5 @@ async def to_code(config):
     cg.add(num.set_offset(False))
     cg.add(var.set_min_fan_speed_low_night_number(num))
 
+    cg.add(var.set_optimistic(config[CONF_OPTIMISTIC]))
     await setup_extended(var, config[CONF_EXTENDED])

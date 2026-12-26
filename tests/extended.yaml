@@ -190,6 +190,12 @@ script:
               id(test_cooling_water_max).make_call().set_value(19.5f).perform();
               id(test_water_offset_h2).make_call().set_value(-1.3f).perform();
               id(test_presence_offset).make_call().set_value(1.5f).perform();
+              ESP_LOGI("test", "preview=%.0f/%.0f/%.0f/%.0f/%.0f/%.0f/%.0f heat=%.1f cool=%.1f h2=%.1f saving=%.1f",
+                       id(test_max_fan_speed_night).state, id(test_max_fan_speed_low).state,
+                       id(test_max_fan_speed_auto).state, id(test_max_fan_speed_high).state,
+                       id(test_performance_low).state, id(test_performance_auto).state, id(test_performance_high).state,
+                       id(test_heating_water_min).state, id(test_cooling_water_max).state,
+                       id(test_water_offset_h2).state, id(test_presence_offset).state);
               break;
             case 6:
               ESP_LOGI("test", "heat=%.1f cool=%.1f h2=%.1f saving=%.1f",
@@ -198,6 +204,7 @@ script:
               id(test_max_fan_speed_night).make_call().set_value(1200).perform();
               break;
             case 7:
+              ESP_LOGI("test", "quiet_reverted=%.0f", id(test_max_fan_speed_night).state);
               id(min_rpm).make_call().set_value(550).perform();
               break;
             case 8:
@@ -205,6 +212,7 @@ script:
               break;
             case 13:
               id(test_water_offset_h4).make_call().set_value(0.7f).perform();
+              ESP_LOGI("test", "h4_preview=%.1f", id(test_water_offset_h4).state);
               break;
             case 14:
               ESP_LOGI("test", "h4=%.1f minimum=%.0f", id(test_water_offset_h4).state, id(min_rpm).state);

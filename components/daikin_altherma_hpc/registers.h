@@ -57,6 +57,7 @@ struct ConfigChanges {
   void set_fan(FanMode value) { set_(FAN, static_cast<uint16_t>(value)); }
   void set_lock(bool value) { set_(LOCK, value ? LOCK : 0); }
   void set_standby(bool value) { set_(STANDBY, value ? STANDBY : 0); }
+  bool touches(uint16_t fields) const { return (mask_ & fields) != 0; }
   bool pending() const { return mask_ != 0; }
   uint16_t apply(uint16_t current) const { return (current & ~mask_) | bits_; }
 

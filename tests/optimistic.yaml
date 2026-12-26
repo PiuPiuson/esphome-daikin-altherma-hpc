@@ -1,0 +1,114 @@
+# The test runner supplies a temporary pseudo-terminal. No physical serial port.
+substitutions:
+  test_port: /tmp/hpc-no-serial-device
+
+esphome:
+  name: hpc-host
+  on_boot:
+    priority: -100
+    then:
+      - component.update: coil
+
+host:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [daikin_altherma_hpc]
+
+logger:
+  level: INFO
+
+uart:
+  port: ${test_port}
+  baud_rate: 9600
+
+modbus:
+  send_wait_time: 300ms
+  turnaround_time: 10ms  # Simulated device only.
+
+climate:
+  - platform: daikin_altherma_hpc
+    id: coil
+    extended: false
+    name: Thermostat
+    update_interval: never
+    lock_controls:
+      id: panel_lock
+      name: Lock Controls
+    air_temperature_offset:
+      id: offset_control
+      name: Air Temperature Offset
+    min_fan_speed_low_night:
+      id: min_rpm
+      name: Minimum Fan Speed in Low and Quiet
+    on_state:
+      then:
+        - script.execute: observe
+
+globals:
+  - id: previewing
+    type: bool
+    initial_value: 'false'
+
+script:
+  - id: observe
+    mode: parallel
+    then:
+        - lambda: |-
+            auto &x = *id(coil);
+            ESP_LOGI("test", "event target=%.1f mode=%d fan=%d action=%d lock=%d offset=%.1f rpm=%.0f warning=%d",
+                     x.target_temperature, x.mode, x.fan_mode.value(), x.action,
+                     id(panel_lock).state, id(offset_control).state, id(min_rpm).state, x.status_has_warning());
+            if (!x.status_has_warning() && !id(previewing)) id(issue_command).execute();
+  - id: revise
+    then:
+      - delay: 100ms
+      - lambda: |-
+          id(previewing) = true;
+          auto &x = *id(coil);
+          x.make_call().set_target_temperature(22.7f).set_fan_mode(climate::CLIMATE_FAN_HIGH).perform();
+          ESP_LOGI("test", "rapid target=%.1f fan=%d", x.target_temperature, x.fan_mode.value());
+          id(previewing) = false;
+  - id: issue_command
+    then:
+      - lambda: |-
+          static int step = 0;
+          auto &x = *id(coil);
+          id(previewing) = true;
+          const uint32_t start = millis();
+          switch (step) {
+            case 0:
+              x.make_call().set_target_temperature(23.4f).set_fan_mode(climate::CLIMATE_FAN_QUIET).perform();
+              break;
+            case 1:
+              x.make_call().set_mode(climate::CLIMATE_MODE_COOL).perform();
+              id(panel_lock).turn_off();
+              id(offset_control).make_call().set_value(-1.3f).perform();
+              id(min_rpm).make_call().set_value(520).perform();
+              break;
+            case 2:
+              // The upper setpoint limit will reject this entire pending batch.
+              x.make_call().set_target_temperature(27.5f).set_mode(climate::CLIMATE_MODE_OFF)
+                .set_fan_mode(climate::CLIMATE_FAN_HIGH).perform();
+              id(panel_lock).turn_on();
+              id(offset_control).make_call().set_value(1.2f).perform();
+              id(min_rpm).make_call().set_value(510).perform();
+              break;
+            case 3:
+              // Controller rejects an otherwise valid fan command.
+              x.make_call().set_fan_mode(climate::CLIMATE_FAN_LOW).perform();
+              break;
+            case 4:
+              x.make_call().set_target_temperature(22.2f).set_fan_mode(climate::CLIMATE_FAN_LOW).perform();
+              id(revise).execute();
+              break;
+            case 5:
+              id(panel_lock).turn_on();
+              break;
+          }
+          ESP_LOGI("test", "immediate=%d target=%.1f mode=%d fan=%d action=%d lock=%d offset=%.1f rpm=%.0f elapsed=%u",
+                   step++, x.target_temperature, x.mode, x.fan_mode.value(), x.action, id(panel_lock).state,
+                   id(offset_control).state, id(min_rpm).state, (unsigned) (millis() - start));
+          id(previewing) = false;

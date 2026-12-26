@@ -25,12 +25,14 @@ class Setting : public number::Number {
  protected:
   void control(float value) override;
   void receive(std::optional<uint16_t> word);
+  void cancel();
   bool valid_(float value) const;
 
   DaikinAlthermaHPC *parent_{nullptr};
   Register reg_{};
   uint8_t scale_{1};
   std::optional<uint16_t> pending_;
+  std::optional<float> confirmed_;
 };
 
 class DaikinAlthermaHPCSwitch : public switch_::Switch, public Component {
@@ -100,6 +102,7 @@ class DaikinAlthermaHPC : public climate::Climate, public PollingComponent, publ
   SUB_TEXT_SENSOR(filter_status)
 
   void add_setting(Setting *setting, Register reg, uint8_t scale);
+  void set_optimistic(bool enabled) { this->optimistic_ = enabled; }
   void set_lock(bool state);
   void set_offset(float value);
   void set_min_rpm(float value);
@@ -121,6 +124,18 @@ class DaikinAlthermaHPC : public climate::Climate, public PollingComponent, publ
   uint16_t expected_echo_{0};
   size_t poll_index_{0};
   bool standby_{false};
+  bool optimistic_{true};
+  bool climate_preview_{false};
+  // Keep the last actual readings separate from the requested state. An FC06
+  // echo alone is insufficient because the panel can clamp a written value.
+  struct {
+    float target{NAN};
+    climate::ClimateMode mode{climate::CLIMATE_MODE_OFF};
+    std::optional<climate::ClimateFanMode> fan;
+    std::optional<bool> lock;
+    float offset{NAN};
+    float min_rpm{NAN};
+  } confirmed_;
   Changes changes_;
   Write checked_write_{};
   size_t fan_bound_index_{0};

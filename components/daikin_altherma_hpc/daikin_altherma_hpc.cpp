@@ -98,23 +98,53 @@ void DaikinAlthermaHPC::control(const climate::ClimateCall &call) {
         break;
     }
   }
+  // Publish one coherent preview for a combined thermostat call. Keep action,
+  // RPM, relays and all measured values driven exclusively by actual replies.
+  if (this->optimistic_ && this->confirmed_.fan) {
+    bool changed = false;
+    if (call.get_target_temperature()) {
+      const auto requested = decode_temperature(*this->changes_.setpoint);
+      changed |= this->target_temperature != requested;
+      this->target_temperature = requested;
+    }
+    if (auto mode = call.get_mode(); mode && this->changes_.config.touches(ConfigChanges::STANDBY)) {
+      changed |= this->mode != *mode;
+      this->mode = *mode;
+    }
+    if (auto fan = call.get_fan_mode(); fan && this->changes_.config.touches(ConfigChanges::FAN)) {
+      changed |= this->fan_mode != *fan;
+      this->fan_mode = *fan;
+    }
+    if (changed) {
+      this->climate_preview_ = true;
+      this->publish_state();
+    }
+  }
   this->next_();
 }
 
 void DaikinAlthermaHPC::set_lock(bool state) {
   this->changes_.config.set_lock(state);
+  if (this->optimistic_ && this->confirmed_.lock) this->lock_controls_switch_->publish_state(state);
   this->next_();
 }
 
 void DaikinAlthermaHPC::set_offset(float value) {
   if (!std::isfinite(value) || value < -12.0f || value > 12.0f) return;
   this->changes_.offset = encode_temperature(value);
+  const auto requested = decode_temperature(*this->changes_.offset);
+  if (this->optimistic_ && std::isfinite(this->confirmed_.offset) &&
+      this->air_temperature_offset_number_->state != requested)
+    this->air_temperature_offset_number_->publish_state(requested);
   this->next_();
 }
 
 void DaikinAlthermaHPC::set_min_rpm(float value) {
   if (!std::isfinite(value) || value < 400 || value > 1500) return;
   this->changes_.min_rpm = static_cast<uint16_t>(std::lround(value));
+  if (this->optimistic_ && std::isfinite(this->confirmed_.min_rpm) &&
+      this->min_fan_speed_low_night_number_->state != *this->changes_.min_rpm)
+    this->min_fan_speed_low_night_number_->publish_state(*this->changes_.min_rpm);
   this->next_();
 }
 
@@ -126,7 +156,7 @@ void DaikinAlthermaHPC::update() {
 }
 
 // Keep one request outstanding. Commands can arrive during a poll or a write.
-// Always start a fresh read-back after changes, never publish an assumed write.
+// Optimistic display values must never replace hardware reads or limit checks.
 void DaikinAlthermaHPC::next_() {
   if (this->operation_ != Operation::IDLE) return;
   if (auto command = this->changes_.take_write()) {
@@ -254,6 +284,8 @@ void DaikinAlthermaHPC::on_read_holding_registers(uint16_t address, std::span<co
     this->apply_read_(this->active_register_, values[0]);
     if (this->poll_index_ == POLL_ORDER.size()) {
       this->status_clear_warning();
+      this->climate_preview_ =
+          this->changes_.setpoint || this->changes_.config.touches(ConfigChanges::FAN | ConfigChanges::STANDBY);
       this->publish_state();
     }
   }
@@ -299,49 +331,56 @@ void DaikinAlthermaHPC::apply_read_(Register reg, uint16_t word) {
       this->fan_speed_sensor_->publish_state(word);
       break;
     case Register::MinFanSpeedLowNight:
-      this->min_fan_speed_low_night_number_->publish_state(word);
+      this->confirmed_.min_rpm = word;
+      if (!this->changes_.min_rpm) this->min_fan_speed_low_night_number_->publish_state(word);
       break;
     case Register::AirTemperatureOffset:
-      this->air_temperature_offset_number_->publish_state(decode_temperature(word));
+      this->confirmed_.offset = decode_temperature(word);
+      if (!this->changes_.offset) this->air_temperature_offset_number_->publish_state(this->confirmed_.offset);
       break;
     case Register::SetPoint:
-      this->target_temperature = decode_temperature(word);
+      this->confirmed_.target = decode_temperature(word);
+      if (!this->changes_.setpoint) this->target_temperature = this->confirmed_.target;
       break;
     case Register::Config:
       this->standby_ = (word & ConfigChanges::STANDBY) != 0;
-      this->lock_controls_switch_->publish_state((word & ConfigChanges::LOCK) != 0);
+      this->confirmed_.lock = (word & ConfigChanges::LOCK) != 0;
+      if (!this->changes_.config.touches(ConfigChanges::LOCK))
+        this->lock_controls_switch_->publish_state(*this->confirmed_.lock);
       switch (static_cast<FanMode>(word & ConfigChanges::FAN)) {
         case FanMode::Min:
-          this->fan_mode = climate::CLIMATE_FAN_LOW;
+          this->confirmed_.fan = climate::CLIMATE_FAN_LOW;
           break;
         case FanMode::Night:
-          this->fan_mode = climate::CLIMATE_FAN_QUIET;
+          this->confirmed_.fan = climate::CLIMATE_FAN_QUIET;
           break;
         case FanMode::Max:
-          this->fan_mode = climate::CLIMATE_FAN_HIGH;
+          this->confirmed_.fan = climate::CLIMATE_FAN_HIGH;
           break;
         default:
-          this->fan_mode = climate::CLIMATE_FAN_AUTO;
+          this->confirmed_.fan = climate::CLIMATE_FAN_AUTO;
           break;
       }
+      if (!this->changes_.config.touches(ConfigChanges::FAN)) this->fan_mode = *this->confirmed_.fan;
       break;
     case Register::HeatCoolSelect:
       if (this->standby_) {
-        this->mode = climate::CLIMATE_MODE_OFF;
+        this->confirmed_.mode = climate::CLIMATE_MODE_OFF;
         this->action = climate::CLIMATE_ACTION_OFF;
       } else {
         switch (static_cast<HeatCoolMode>(word)) {
           case HeatCoolMode::Auto:
-            this->mode = climate::CLIMATE_MODE_HEAT_COOL;
+            this->confirmed_.mode = climate::CLIMATE_MODE_HEAT_COOL;
             break;
           case HeatCoolMode::Heat:
-            this->mode = climate::CLIMATE_MODE_HEAT;
+            this->confirmed_.mode = climate::CLIMATE_MODE_HEAT;
             break;
           case HeatCoolMode::Cool:
-            this->mode = climate::CLIMATE_MODE_COOL;
+            this->confirmed_.mode = climate::CLIMATE_MODE_COOL;
             break;
         }
       }
+      if (!this->changes_.config.touches(ConfigChanges::STANDBY)) this->mode = this->confirmed_.mode;
       break;
     default:
       break;
@@ -349,7 +388,7 @@ void DaikinAlthermaHPC::apply_read_(Register reg, uint16_t word) {
 }
 
 // A failed selector write must not be followed by a wake-up. Never replay a
-// half-completed command after a disconnect. Resume polling at the next interval.
+// half-completed command after a disconnect.
 void DaikinAlthermaHPC::fail_() {
   ESP_LOGW(TAG, "Modbus request failed for register %u", static_cast<unsigned>(this->active_register_));
   if (this->operation_ == Operation::EXTRA || this->operation_ == Operation::VERIFY) {
@@ -366,10 +405,34 @@ void DaikinAlthermaHPC::fail_() {
 
 void DaikinAlthermaHPC::abort_batch_() {
   this->changes_ = {};
-  for (auto *setting : this->settings_) setting->pending_.reset();
-  this->operation_ = Operation::IDLE;
+  const bool command_failed = this->operation_ != Operation::POLL;
   this->poll_index_ = POLL_END;
   this->status_set_warning();
+  for (auto *setting : this->settings_) setting->cancel();
+  if (this->optimistic_) {
+    if (this->confirmed_.lock) this->lock_controls_switch_->publish_state(*this->confirmed_.lock);
+    if (std::isfinite(this->confirmed_.offset) &&
+        this->air_temperature_offset_number_->state != this->confirmed_.offset)
+      this->air_temperature_offset_number_->publish_state(this->confirmed_.offset);
+    if (std::isfinite(this->confirmed_.min_rpm) &&
+        this->min_fan_speed_low_night_number_->state != this->confirmed_.min_rpm)
+      this->min_fan_speed_low_night_number_->publish_state(this->confirmed_.min_rpm);
+    if (this->climate_preview_) {
+      this->climate_preview_ = false;
+      this->target_temperature = this->confirmed_.target;
+      this->mode = this->confirmed_.mode;
+      this->fan_mode = this->confirmed_.fan;
+      this->publish_state();
+    }
+  }
+  this->operation_ = Operation::IDLE;
+  // A lost acknowledgement can mean the board accepted a write. Reconcile
+  // promptly with a single read-only poll, never retry a failed write.
+  if (command_failed)
+    this->set_timeout("resync", 250, [this]() {
+      if (this->status_has_warning()) this->update();
+    });
+  this->next_();
 }
 
 bool DaikinAlthermaHPC::on_no_response(std::span<const uint8_t>) {

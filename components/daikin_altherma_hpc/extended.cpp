@@ -17,20 +17,30 @@ bool Setting::valid_(float value) const {
 
 void Setting::control(float value) {
   // A board must first have returned a valid value for this specific setting.
-  if (!this->has_state() || !this->valid_(value)) {
+  if (!this->confirmed_ || !this->valid_(value)) {
     ESP_LOGW(TAG, "Blocked register %u write, unsupported or out of range", static_cast<unsigned>(this->reg_));
     return;
   }
   this->pending_ = static_cast<uint16_t>(std::lround(value * this->scale_));
+  const float requested = static_cast<int16_t>(*this->pending_) / static_cast<float>(this->scale_);
+  if (this->parent_->optimistic_ && this->state != requested) this->publish_state(requested);
   this->parent_->next_();
+}
+
+void Setting::cancel() {
+  this->pending_.reset();
+  if (this->confirmed_ && this->state != *this->confirmed_) this->publish_state(*this->confirmed_);
 }
 
 void Setting::receive(std::optional<uint16_t> word) {
   const float value = word ? static_cast<int16_t>(*word) / static_cast<float>(this->scale_) : NAN;
   if (this->valid_(value)) {
-    this->publish_state(value);
+    this->confirmed_ = value;
+    // A reply to an earlier read must never undo a newer tap.
+    if (!this->pending_ && (!this->has_state() || this->state != value)) this->publish_state(value);
   } else {
-    this->pending_.reset();
+    this->cancel();
+    this->confirmed_.reset();
     if (!this->has_state()) return;
     // Number::publish_state would mark an unconfirmed value as known.
     this->set_has_state(false);

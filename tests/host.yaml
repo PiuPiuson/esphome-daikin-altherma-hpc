@@ -32,6 +32,7 @@ climate:
   - platform: daikin_altherma_hpc
     id: coil
     extended: false
+    optimistic: false
     name: Thermostat
     update_interval: never
     lock_controls:

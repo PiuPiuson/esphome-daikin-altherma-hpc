@@ -4,7 +4,6 @@
 #include "esphome/core/log.h"
 
 #include <array>
-#include <utility>
 
 namespace esphome::daikin_altherma_hpc {
 
@@ -43,6 +42,14 @@ climate::ClimateTraits DaikinAlthermaHPC::traits() {
 }
 
 void DaikinAlthermaHPC::control(const climate::ClimateCall &call) {
+  // Validate before applying any other part of a combined call.
+  if (auto target = call.get_target_temperature()) {
+    if (!std::isfinite(*target) || *target < 5.0f || *target > 40.0f) {
+      ESP_LOGW(TAG, "Setpoint outside the controller range");
+      return;
+    }
+    this->changes_.setpoint = encode_temperature(*target);
+  }
   if (auto mode = call.get_mode()) {
     switch (*mode) {
       case climate::CLIMATE_MODE_OFF:
@@ -79,8 +86,6 @@ void DaikinAlthermaHPC::control(const climate::ClimateCall &call) {
         break;
     }
   }
-  if (auto target = call.get_target_temperature(); target && std::isfinite(*target))
-    this->changes_.setpoint = encode_temperature(*target);
   this->next_();
 }
 
@@ -90,11 +95,13 @@ void DaikinAlthermaHPC::set_lock(bool state) {
 }
 
 void DaikinAlthermaHPC::set_offset(float value) {
+  if (!std::isfinite(value) || value < -12.0f || value > 12.0f) return;
   this->changes_.offset = encode_temperature(value);
   this->next_();
 }
 
 void DaikinAlthermaHPC::set_min_rpm(float value) {
+  if (!std::isfinite(value) || value < 400 || value > 1500) return;
   this->changes_.min_rpm = static_cast<uint16_t>(std::lround(value));
   this->next_();
 }
@@ -111,9 +118,14 @@ void DaikinAlthermaHPC::update() {
 void DaikinAlthermaHPC::next_() {
   if (this->operation_ != Operation::IDLE) return;
   if (auto command = this->changes_.take_write()) {
-    this->write_(*command);
+    if (command->reg == Register::SetPoint || command->reg == Register::MinFanSpeedLowNight) {
+      this->checked_write_ = *command;
+      this->read_(command->reg == Register::SetPoint ? Register::WebFlags : Register::MaxFanSpeedNight,
+                  Operation::CHECK_LIMIT);
+    } else {
+      this->write_(*command);
+    }
   } else if (this->changes_.config.pending()) {
-    this->active_config_ = std::exchange(this->changes_.config, ConfigChanges{});
     this->read_(Register::Config, Operation::READ_CONFIG);
   } else if (this->poll_index_ < POLL_ORDER.size()) {
     this->read_(POLL_ORDER[this->poll_index_++], Operation::POLL);
@@ -124,6 +136,55 @@ void DaikinAlthermaHPC::read_(Register reg, Operation operation) {
   this->operation_ = operation;
   this->active_register_ = reg;
   if (!this->read_holding_registers(static_cast<uint16_t>(reg), 1)) this->fail_();
+}
+
+// Query the limits only on a user command. Avoid relying on stale limits after a panel change.
+void DaikinAlthermaHPC::check_limit_(uint16_t limit) {
+  const auto command = this->checked_write_;
+  // A newer value arrived during validation. Never commit the superseded value.
+  if ((command.reg == Register::SetPoint && this->changes_.setpoint) ||
+      (command.reg == Register::MinFanSpeedLowNight && this->changes_.min_rpm)) {
+    this->operation_ = Operation::IDLE;
+    this->next_();
+    return;
+  }
+  switch (this->active_register_) {
+    case Register::WebFlags:
+      this->read_((limit & (1U << 5)) ? Register::MinWebSetPoint : Register::MinSetPoint, Operation::CHECK_LIMIT);
+      return;
+    case Register::MinSetPoint:
+    case Register::MinWebSetPoint:
+      if (limit >= 50 && limit <= command.value) {
+        this->read_(this->active_register_ == Register::MinSetPoint ? Register::MaxSetPoint : Register::MaxWebSetPoint,
+                    Operation::CHECK_LIMIT);
+        return;
+      }
+      break;
+    case Register::MaxSetPoint:
+    case Register::MaxWebSetPoint:
+      if (limit <= (this->active_register_ == Register::MaxSetPoint ? 350 : 400) && command.value <= limit) {
+        this->write_(command);
+        return;
+      }
+      break;
+    case Register::MaxFanSpeedNight:
+      if (limit >= 400 && limit <= 1500) {
+        this->night_max_ = limit;
+        this->read_(Register::MaxFanSpeedLow, Operation::CHECK_LIMIT);
+        return;
+      }
+      break;
+    case Register::MaxFanSpeedLow:
+      if (limit <= 1500 && command.value <= limit && command.value <= this->night_max_) {
+        this->write_(command);
+        return;
+      }
+      break;
+    default:
+      break;
+  }
+  ESP_LOGW(TAG, "Blocked register %u write outside configured limits", static_cast<unsigned>(command.reg));
+  this->abort_batch_();
 }
 
 void DaikinAlthermaHPC::write_(Write command) {
@@ -140,11 +201,27 @@ void DaikinAlthermaHPC::on_read_holding_registers(uint16_t address, std::span<co
     this->fail_();
     return;
   }
+  if (this->operation_ == Operation::CHECK_LIMIT) {
+    this->check_limit_(values[0]);
+    return;
+  }
+  if ((this->active_register_ == Register::Config && (values[0] & ConfigChanges::FAN) > 3) ||
+      (this->active_register_ == Register::HeatCoolSelect && !this->standby_ && values[0] != 0 && values[0] != 3 &&
+       values[0] != 5)) {
+    ESP_LOGW(TAG, "Unexpected controller mode word: 0x%04X", values[0]);
+    this->abort_batch_();
+    return;
+  }
   if (this->operation_ == Operation::READ_CONFIG) {
-    const auto updated = this->active_config_.apply(values[0]);
-    if (updated != values[0]) {
-      this->write_({Register::Config, updated});
-      return;
+    // Fold in commands received during the read, especially OFF during a wake-up.
+    // If the selector changed, acknowledge that change before writing the standby bit.
+    if (!this->changes_.mode) {
+      const auto updated = this->changes_.config.apply(values[0]);
+      this->changes_.config = {};
+      if (updated != values[0]) {
+        this->write_({Register::Config, updated});
+        return;
+      }
     }
     this->poll_index_ = 0;
   } else if (this->operation_ == Operation::POLL) {
@@ -229,13 +306,11 @@ void DaikinAlthermaHPC::apply_read_(Register reg, uint16_t word) {
           case HeatCoolMode::Cool:
             this->mode = climate::CLIMATE_MODE_COOL;
             break;
-          default:
-            ESP_LOGW(TAG, "Unrecognized mode: %u", word);
-            this->mode = climate::CLIMATE_MODE_OFF;
-            this->action = climate::CLIMATE_ACTION_OFF;
         }
       }
       break;
+    default:
+      break;  // Limit registers are only read by check_limit_().
   }
 }
 
@@ -243,6 +318,10 @@ void DaikinAlthermaHPC::apply_read_(Register reg, uint16_t word) {
 // half-completed command after a disconnect. Resume polling at the next interval.
 void DaikinAlthermaHPC::fail_() {
   ESP_LOGW(TAG, "Modbus request failed for register %u", static_cast<unsigned>(this->active_register_));
+  this->abort_batch_();
+}
+
+void DaikinAlthermaHPC::abort_batch_() {
   this->changes_ = {};
   this->operation_ = Operation::IDLE;
   this->poll_index_ = POLL_ORDER.size();

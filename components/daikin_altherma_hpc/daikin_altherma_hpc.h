@@ -68,19 +68,22 @@ class DaikinAlthermaHPC : public climate::Climate, public PollingComponent, publ
   DaikinAlthermaHPCNumber *air_temperature_offset_number_{nullptr};
   DaikinAlthermaHPCNumber *min_fan_speed_low_night_number_{nullptr};
 
-  enum class Operation { IDLE, POLL, READ_CONFIG, WRITE };
+  enum class Operation { IDLE, POLL, READ_CONFIG, CHECK_LIMIT, WRITE };
   Operation operation_{Operation::IDLE};
   Register active_register_{Register::AirTemperature};
   uint16_t expected_echo_{0};
   size_t poll_index_{0};
   bool standby_{false};
   Changes changes_;
-  ConfigChanges active_config_;
+  Write checked_write_{};
+  uint16_t night_max_{0};
 
   void next_();
   void read_(Register reg, Operation operation);
+  void check_limit_(uint16_t limit);
   void write_(Write command);
   void fail_();
+  void abort_batch_();
   void apply_read_(Register reg, uint16_t value);
 };
 

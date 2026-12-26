@@ -14,10 +14,17 @@ enum class Register : uint16_t {
   OutputStatus = 9,
   FanSpeed = 15,
   Config = 201,
+  MinSetPoint = 202,
+  MaxSetPoint = 203,
   MinFanSpeedLowNight = 210,
+  MaxFanSpeedNight = 211,
+  MaxFanSpeedLow = 212,
   SetPoint = 231,
   HeatCoolSelect = 233,
   AirTemperatureOffset = 242,
+  MinWebSetPoint = 245,
+  MaxWebSetPoint = 246,
+  WebFlags = 247,
 };
 
 enum class FanMode : uint16_t { Auto = 0, Min = 1, Night = 2, Max = 3 };

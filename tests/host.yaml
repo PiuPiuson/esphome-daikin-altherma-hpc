@@ -46,7 +46,20 @@ climate:
       then:
         - script.execute: next_command
 
+# Only retry by starting a new poll after the component reports failure.
+interval:
+  - interval: 100ms
+    then:
+      - lambda: |-
+          if (id(coil).status_has_warning()) id(coil).update();
+
 script:
+  - id: interrupt_wake
+    then:
+      - delay: 120ms
+      - climate.control:
+          id: coil
+          mode: "OFF"
   - id: next_command
     then:
       - lambda: |-
@@ -65,4 +78,17 @@ script:
             case 6: id(min_rpm).make_call().set_value(520).perform(); break;
             case 7: x.make_call().set_mode(climate::CLIMATE_MODE_OFF).perform(); break;
             case 8: x.make_call().set_mode(climate::CLIMATE_MODE_COOL).perform(); break;
+            case 9: x.make_call().set_target_temperature(25.0f).perform(); break;
+            case 10: id(min_rpm).make_call().set_value(650).perform(); break;
+            case 11: id(panel_lock).turn_on(); break;
+            case 12:
+              x.make_call().set_mode(climate::CLIMATE_MODE_HEAT).perform();
+              id(interrupt_wake).execute();
+              break;
+            case 13: x.make_call().set_target_temperature(24.5f).perform(); break;
+            case 14:
+              x.make_call().set_mode(climate::CLIMATE_MODE_COOL).set_fan_mode(climate::CLIMATE_FAN_HIGH).perform();
+              id(panel_lock).turn_on();
+              break;
+            case 15: x.make_call().set_target_temperature(100.0f).set_mode(climate::CLIMATE_MODE_HEAT).perform(); break;
           }

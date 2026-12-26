@@ -140,7 +140,7 @@ async def to_code(config):
     cg.add(var.set_air_temperature_offset_number(num))
 
     conf = config[CONF_MIN_FAN_SPEED_LOW_QUIET]
-    num = await number.new_number(conf, min_value=400, max_value=1700, step=1)
+    num = await number.new_number(conf, min_value=400, max_value=1500, step=1)
     await cg.register_component(num, conf)
     cg.add(num.set_parent(var))
     cg.add(num.set_offset(False))

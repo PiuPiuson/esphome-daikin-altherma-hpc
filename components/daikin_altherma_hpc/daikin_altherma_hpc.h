@@ -8,11 +8,30 @@
 #include "esphome/components/number/number.h"
 #include "esphome/components/switch/switch.h"
 #include "esphome/components/climate/climate.h"
+#include "esphome/components/binary_sensor/binary_sensor.h"
+#include "esphome/components/text_sensor/text_sensor.h"
 #include "registers.h"
+
+#include <vector>
 
 namespace esphome::daikin_altherma_hpc {
 
 class DaikinAlthermaHPC;
+
+// One settings entity per register, including limits shared between programs.
+class Setting : public number::Number {
+  friend class DaikinAlthermaHPC;
+
+ protected:
+  void control(float value) override;
+  void receive(std::optional<uint16_t> word);
+  bool valid_(float value) const;
+
+  DaikinAlthermaHPC *parent_{nullptr};
+  Register reg_{};
+  uint8_t scale_{1};
+  std::optional<uint16_t> pending_;
+};
 
 class DaikinAlthermaHPCSwitch : public switch_::Switch, public Component {
  public:
@@ -54,6 +73,33 @@ class DaikinAlthermaHPC : public climate::Climate, public PollingComponent, publ
   void set_air_temperature_offset_number(DaikinAlthermaHPCNumber *num) { this->air_temperature_offset_number_ = num; }
   void set_min_fan_speed_low_night_number(DaikinAlthermaHPCNumber *num) { this->min_fan_speed_low_night_number_ = num; }
 
+  SUB_SENSOR(effective_setpoint)
+  SUB_SENSOR(controller_status)
+  SUB_SENSOR(alarm_code)
+  SUB_SENSOR(filter_interval)
+  SUB_SENSOR(fan_hours)
+  SUB_SENSOR(filter_remaining)
+  SUB_SENSOR(setpoint_min)
+  SUB_SENSOR(setpoint_max)
+  SUB_SENSOR(web_min)
+  SUB_SENSOR(web_max)
+  SUB_SENSOR(web_flags)
+  SUB_BINARY_SENSOR(valve_1)
+  SUB_BINARY_SENSOR(valve_2)
+  SUB_BINARY_SENSOR(heating_active)
+  SUB_BINARY_SENSOR(cooling_active)
+  SUB_BINARY_SENSOR(fan_blocked)
+  SUB_BINARY_SENSOR(antifreeze)
+  SUB_BINARY_SENSOR(alarm)
+  SUB_BINARY_SENSOR(motor_fault)
+  SUB_BINARY_SENSOR(probe_fault)
+  SUB_BINARY_SENSOR(filter_alert)
+  SUB_BINARY_SENSOR(supervised)
+  SUB_TEXT_SENSOR(operating_status)
+  SUB_TEXT_SENSOR(alarm_details)
+  SUB_TEXT_SENSOR(filter_status)
+
+  void add_setting(Setting *setting, Register reg, uint8_t scale);
   void set_lock(bool state);
   void set_offset(float value);
   void set_min_rpm(float value);
@@ -68,7 +114,8 @@ class DaikinAlthermaHPC : public climate::Climate, public PollingComponent, publ
   DaikinAlthermaHPCNumber *air_temperature_offset_number_{nullptr};
   DaikinAlthermaHPCNumber *min_fan_speed_low_night_number_{nullptr};
 
-  enum class Operation { IDLE, POLL, READ_CONFIG, CHECK_LIMIT, WRITE };
+  friend class Setting;
+  enum class Operation { IDLE, POLL, EXTRA, READ_CONFIG, CHECK_LIMIT, CHECK_FAN, WRITE, VERIFY };
   Operation operation_{Operation::IDLE};
   Register active_register_{Register::AirTemperature};
   uint16_t expected_echo_{0};
@@ -76,7 +123,19 @@ class DaikinAlthermaHPC : public climate::Climate, public PollingComponent, publ
   bool standby_{false};
   Changes changes_;
   Write checked_write_{};
-  uint16_t night_max_{0};
+  size_t fan_bound_index_{0};
+  size_t slow_index_{0};
+  std::vector<Setting *> settings_;
+  std::optional<uint16_t> filter_interval_;
+  std::optional<uint16_t> fan_hours_;
+  std::optional<bool> filter_alert_;
+
+  bool extended_() const { return this->effective_setpoint_sensor_ != nullptr; }
+  Setting *setting_(Register reg);
+  std::optional<Write> take_setting_();
+  void check_fan_(std::optional<uint16_t> limit);
+  void apply_extra_(Register reg, std::optional<uint16_t> word);
+  void publish_filter_();
 
   void next_();
   void read_(Register reg, Operation operation);

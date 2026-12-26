@@ -14,6 +14,18 @@ static constexpr std::array POLL_ORDER{
     Register::HeatCoolSelect,
 };
 
+// Publish the thermostat first, then refresh live diagnostics and a rotating
+// subset of the slower configuration registers. Never read a block of words.
+static constexpr std::array LIVE{Register::EffectiveSetPoint, Register::Status, Register::Alarms};
+static constexpr std::array SLOW{
+    Register::FilterInterval,   Register::FanHours,        Register::HeatingWaterMin, Register::CoolingWaterMax,
+    Register::MaxFanSpeedNight, Register::MaxFanSpeedLow,  Register::MaxFanSpeedAuto, Register::MaxFanSpeedHigh,
+    Register::PerformanceLow,   Register::PerformanceAuto, Register::PerformanceHigh, Register::PresenceOffset,
+    Register::WaterOffsetH2,    Register::WaterOffsetH4,   Register::WebFlags,        Register::MinSetPoint,
+    Register::MaxSetPoint,      Register::MinWebSetPoint,  Register::MaxWebSetPoint};
+static constexpr size_t SLOW_PER_POLL = 4;
+static constexpr size_t POLL_END = POLL_ORDER.size() + LIVE.size() + SLOW_PER_POLL;
+
 void DaikinAlthermaHPCSwitch::dump_config() { LOG_SWITCH("", "Lock controls", this); }
 
 void DaikinAlthermaHPCSwitch::write_state(bool state) { this->parent_->set_lock(state); }
@@ -118,32 +130,51 @@ void DaikinAlthermaHPC::update() {
 void DaikinAlthermaHPC::next_() {
   if (this->operation_ != Operation::IDLE) return;
   if (auto command = this->changes_.take_write()) {
-    if (command->reg == Register::SetPoint || command->reg == Register::MinFanSpeedLowNight) {
+    if (command->reg == Register::SetPoint) {
       this->checked_write_ = *command;
-      this->read_(command->reg == Register::SetPoint ? Register::WebFlags : Register::MaxFanSpeedNight,
-                  Operation::CHECK_LIMIT);
+      this->read_(Register::WebFlags, Operation::CHECK_LIMIT);
+    } else if (command->reg == Register::MinFanSpeedLowNight) {
+      this->checked_write_ = *command;
+      this->fan_bound_index_ = 0;
+      this->check_fan_(std::nullopt);
     } else {
       this->write_(*command);
     }
   } else if (this->changes_.config.pending()) {
     this->read_(Register::Config, Operation::READ_CONFIG);
+  } else if (auto setting = this->take_setting_()) {
+    this->checked_write_ = *setting;
+    this->fan_bound_index_ = 0;
+    this->check_fan_(std::nullopt);
   } else if (this->poll_index_ < POLL_ORDER.size()) {
     this->read_(POLL_ORDER[this->poll_index_++], Operation::POLL);
+  } else if (this->extended_() && this->poll_index_ < POLL_END) {
+    const auto index = this->poll_index_++ - POLL_ORDER.size();
+    if (index < LIVE.size()) {
+      this->read_(LIVE[index], Operation::EXTRA);
+    } else {
+      const auto reg = SLOW[this->slow_index_];
+      this->slow_index_ = (this->slow_index_ + 1) % SLOW.size();
+      this->read_(reg, Operation::EXTRA);
+    }
   }
 }
 
 void DaikinAlthermaHPC::read_(Register reg, Operation operation) {
   this->operation_ = operation;
   this->active_register_ = reg;
-  if (!this->read_holding_registers(static_cast<uint16_t>(reg), 1)) this->fail_();
+  if (!this->read_holding_registers(static_cast<uint16_t>(reg), 1)) {
+    // A full queue is a transport problem. Do not recurse through the other optional reads.
+    if (operation == Operation::EXTRA) this->poll_index_ = POLL_END;
+    this->fail_();
+  }
 }
 
 // Query the limits only on a user command. Avoid relying on stale limits after a panel change.
 void DaikinAlthermaHPC::check_limit_(uint16_t limit) {
   const auto command = this->checked_write_;
   // A newer value arrived during validation. Never commit the superseded value.
-  if ((command.reg == Register::SetPoint && this->changes_.setpoint) ||
-      (command.reg == Register::MinFanSpeedLowNight && this->changes_.min_rpm)) {
+  if (this->changes_.setpoint) {
     this->operation_ = Operation::IDLE;
     this->next_();
     return;
@@ -163,19 +194,6 @@ void DaikinAlthermaHPC::check_limit_(uint16_t limit) {
     case Register::MaxSetPoint:
     case Register::MaxWebSetPoint:
       if (limit <= (this->active_register_ == Register::MaxSetPoint ? 350 : 400) && command.value <= limit) {
-        this->write_(command);
-        return;
-      }
-      break;
-    case Register::MaxFanSpeedNight:
-      if (limit >= 400 && limit <= 1500) {
-        this->night_max_ = limit;
-        this->read_(Register::MaxFanSpeedLow, Operation::CHECK_LIMIT);
-        return;
-      }
-      break;
-    case Register::MaxFanSpeedLow:
-      if (limit <= 1500 && command.value <= limit && command.value <= this->night_max_) {
         this->write_(command);
         return;
       }
@@ -201,6 +219,10 @@ void DaikinAlthermaHPC::on_read_holding_registers(uint16_t address, std::span<co
     this->fail_();
     return;
   }
+  if (this->operation_ == Operation::CHECK_FAN) {
+    this->check_fan_(values[0]);
+    return;
+  }
   if (this->operation_ == Operation::CHECK_LIMIT) {
     this->check_limit_(values[0]);
     return;
@@ -224,6 +246,10 @@ void DaikinAlthermaHPC::on_read_holding_registers(uint16_t address, std::span<co
       }
     }
     this->poll_index_ = 0;
+  } else if (this->operation_ == Operation::EXTRA || this->operation_ == Operation::VERIFY) {
+    if (this->operation_ == Operation::VERIFY && values[0] != this->expected_echo_)
+      ESP_LOGW(TAG, "Controller returned a different value for register %u", static_cast<unsigned>(address));
+    this->apply_extra_(this->active_register_, values[0]);
   } else if (this->operation_ == Operation::POLL) {
     this->apply_read_(this->active_register_, values[0]);
     if (this->poll_index_ == POLL_ORDER.size()) {
@@ -241,6 +267,10 @@ void DaikinAlthermaHPC::on_write_single_register(uint16_t address, uint16_t valu
     this->fail_();
     return;
   }
+  if (this->setting_(this->active_register_)) {
+    this->read_(this->active_register_, Operation::VERIFY);
+    return;
+  }
   this->operation_ = Operation::IDLE;
   this->next_();
 }
@@ -254,6 +284,10 @@ void DaikinAlthermaHPC::apply_read_(Register reg, uint16_t word) {
       this->water_temperature_sensor_->publish_state(decode_temperature(word));
       break;
     case Register::OutputStatus:
+      if (this->extended_()) {
+        this->valve_1_binary_sensor_->publish_state((word & 1U) != 0);
+        this->valve_2_binary_sensor_->publish_state((word & 2U) != 0);
+      }
       if (word & (1U << 2))
         this->action = climate::CLIMATE_ACTION_COOLING;
       else if (word & (1U << 3))
@@ -310,7 +344,7 @@ void DaikinAlthermaHPC::apply_read_(Register reg, uint16_t word) {
       }
       break;
     default:
-      break;  // Limit registers are only read by check_limit_().
+      break;
   }
 }
 
@@ -318,13 +352,23 @@ void DaikinAlthermaHPC::apply_read_(Register reg, uint16_t word) {
 // half-completed command after a disconnect. Resume polling at the next interval.
 void DaikinAlthermaHPC::fail_() {
   ESP_LOGW(TAG, "Modbus request failed for register %u", static_cast<unsigned>(this->active_register_));
+  if (this->operation_ == Operation::EXTRA || this->operation_ == Operation::VERIFY) {
+    this->apply_extra_(this->active_register_, std::nullopt);
+    // Missing optional registers must not discard a pending thermostat command.
+    if (this->operation_ == Operation::EXTRA) {
+      this->operation_ = Operation::IDLE;
+      this->next_();
+      return;
+    }
+  }
   this->abort_batch_();
 }
 
 void DaikinAlthermaHPC::abort_batch_() {
   this->changes_ = {};
+  for (auto *setting : this->settings_) setting->pending_.reset();
   this->operation_ = Operation::IDLE;
-  this->poll_index_ = POLL_ORDER.size();
+  this->poll_index_ = POLL_END;
   this->status_set_warning();
 }
 

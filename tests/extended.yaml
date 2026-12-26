@@ -1,0 +1,224 @@
+# The test runner supplies a temporary pseudo-terminal. No physical serial port.
+substitutions:
+  test_port: /tmp/hpc-no-serial-device
+
+esphome:
+  name: hpc-host
+  on_boot:
+    priority: -100
+    then:
+      - component.update: coil
+
+host:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [daikin_altherma_hpc]
+
+logger:
+  level: INFO
+
+uart:
+  port: ${test_port}
+  baud_rate: 9600
+
+modbus:
+  send_wait_time: 300ms
+  turnaround_time: 10ms  # Simulated device only.
+
+climate:
+  - platform: daikin_altherma_hpc
+    id: coil
+    name: Thermostat
+    update_interval: never
+    min_fan_speed_low_night:
+      id: min_rpm
+      name: Minimum RPM
+    extended:
+      effective_setpoint:
+        id: test_effective_setpoint
+        name: Effective Setpoint
+      valve_1:
+        id: test_valve_1
+        name: Valve 1
+      valve_2:
+        id: test_valve_2
+        name: Valve 2
+      heating_active:
+        id: test_heating_active
+        name: Heating Active
+      cooling_active:
+        id: test_cooling_active
+        name: Cooling Active
+      fan_blocked:
+        id: test_fan_blocked
+        name: Fan Blocked
+      antifreeze:
+        id: test_antifreeze
+        name: Antifreeze
+      operating_status:
+        id: test_operating_status
+        name: Operating Status
+      alarm_code:
+        id: test_alarm_code
+        name: Alarm Code
+      alarm:
+        id: test_alarm
+        name: Alarm
+      motor_fault:
+        id: test_motor_fault
+        name: Motor Fault
+      probe_fault:
+        id: test_probe_fault
+        name: Probe Fault
+      filter_alert:
+        id: test_filter_alert
+        name: Filter Alert
+      alarm_details:
+        id: test_alarm_details
+        name: Alarm Details
+      filter_interval:
+        id: test_filter_interval
+        name: Filter Interval
+      fan_hours:
+        id: test_fan_hours
+        name: Fan Hours
+      filter_remaining:
+        id: test_filter_remaining
+        name: Filter Remaining
+      filter_status:
+        id: test_filter_status
+        name: Filter Status
+      supervised:
+        id: test_supervised
+        name: Supervised
+      web_min:
+        id: test_web_min
+        name: Web Min
+      web_max:
+        id: test_web_max
+        name: Web Max
+      setpoint_min:
+        id: test_setpoint_min
+        name: Setpoint Min
+      setpoint_max:
+        id: test_setpoint_max
+        name: Setpoint Max
+      max_fan_speed_night:
+        id: test_max_fan_speed_night
+        name: Max Fan Speed Night
+      max_fan_speed_low:
+        id: test_max_fan_speed_low
+        name: Max Fan Speed Low
+      max_fan_speed_auto:
+        id: test_max_fan_speed_auto
+        name: Max Fan Speed Auto
+      max_fan_speed_high:
+        id: test_max_fan_speed_high
+        name: Max Fan Speed High
+      performance_low:
+        id: test_performance_low
+        name: Performance Low
+      performance_auto:
+        id: test_performance_auto
+        name: Performance Auto
+      performance_high:
+        id: test_performance_high
+        name: Performance High
+      heating_water_min:
+        id: test_heating_water_min
+        name: Heating Water Min
+      cooling_water_max:
+        id: test_cooling_water_max
+        name: Cooling Water Max
+      water_offset_h2:
+        id: test_water_offset_h2
+        name: Water Offset H2
+      water_offset_h4:
+        id: test_water_offset_h4
+        name: Water Offset H4
+      presence_offset:
+        id: test_presence_offset
+        name: Presence Offset
+    on_state:
+      then:
+        - script.execute: next_command
+
+# A periodic trigger starts the next cycle only when the bus is idle.
+interval:
+  - interval: 100ms
+    then:
+      - component.update: coil
+
+script:
+  - id: next_command
+    then:
+      - lambda: |-
+          static int step = 0;
+          ESP_LOGI("test", "cycle=%d room=%.1f", step, id(coil).current_temperature);
+          if (step > 0) {
+            ESP_LOGI("test", "service=%s hours=%.0f interval=%.0f remaining=%.0f known=%d",
+                     id(test_filter_status).state.c_str(), id(test_fan_hours).state,
+                     id(test_filter_interval).state, id(test_filter_remaining).state,
+                     id(test_alarm).has_state());
+            ESP_LOGI("test", "status=%s faults=%s",
+                     id(test_operating_status).state.c_str(), id(test_alarm_details).state.c_str());
+          }
+          switch (step++) {
+            case 1:
+              ESP_LOGI("test", "target=%.1f valves=%d%d heat=%d cool=%d stop=%d frost=%d code=%.0f alarm=%d motor=%d probe=%d filter=%d",
+                       id(test_effective_setpoint).state, id(test_valve_1).state, id(test_valve_2).state,
+                       id(test_heating_active).state, id(test_cooling_active).state, id(test_fan_blocked).state,
+                       id(test_antifreeze).state, id(test_alarm_code).state, id(test_alarm).state,
+                       id(test_motor_fault).state, id(test_probe_fault).state, id(test_filter_alert).state);
+              break;
+            case 5:
+              ESP_LOGI("test", "local=%.1f-%.1f web=%.1f-%.1f restricted=%d h4_valid=%d",
+                       id(test_setpoint_min).state, id(test_setpoint_max).state, id(test_web_min).state,
+                       id(test_web_max).state, id(test_supervised).state, id(test_water_offset_h4).has_state());
+              id(test_water_offset_h4).make_call().set_value(-2.0f).perform();
+              id(test_max_fan_speed_night).make_call().set_value(570).perform();
+              id(test_max_fan_speed_low).make_call().set_value(730).perform();
+              id(test_max_fan_speed_auto).make_call().set_value(1150).perform();
+              id(test_max_fan_speed_high).make_call().set_value(1490).perform();
+              id(test_performance_low).make_call().set_value(800).perform();
+              id(test_performance_auto).make_call().set_value(1250).perform();
+              id(test_performance_high).make_call().set_value(1600).perform();
+              id(test_heating_water_min).make_call().set_value(32.5f).perform();
+              id(test_cooling_water_max).make_call().set_value(19.5f).perform();
+              id(test_water_offset_h2).make_call().set_value(-1.3f).perform();
+              id(test_presence_offset).make_call().set_value(1.5f).perform();
+              break;
+            case 6:
+              ESP_LOGI("test", "heat=%.1f cool=%.1f h2=%.1f saving=%.1f",
+                       id(test_heating_water_min).state, id(test_cooling_water_max).state,
+                       id(test_water_offset_h2).state, id(test_presence_offset).state);
+              id(test_max_fan_speed_night).make_call().set_value(1200).perform();
+              break;
+            case 7:
+              id(min_rpm).make_call().set_value(550).perform();
+              break;
+            case 8:
+              id(min_rpm).make_call().set_value(520).perform();
+              break;
+            case 13:
+              id(test_water_offset_h4).make_call().set_value(0.7f).perform();
+              break;
+            case 14:
+              ESP_LOGI("test", "h4=%.1f minimum=%.0f", id(test_water_offset_h4).state, id(min_rpm).state);
+              break;
+            case 15:
+              ESP_LOGI("test", "valves=%d%d heat=%d cool=%d stop=%d frost=%d",
+                       id(test_valve_1).state, id(test_valve_2).state, id(test_heating_active).state,
+                       id(test_cooling_active).state, id(test_fan_blocked).state, id(test_antifreeze).state);
+              id(test_water_offset_h4).make_call().set_value(-0.2f).perform();
+              id(test_presence_offset).make_call().set_value(2.0f).perform();
+              break;
+            case 16:
+              ESP_LOGI("test", "h4_after_timeout=%d saving=%.1f", id(test_water_offset_h4).has_state(),
+                       id(test_presence_offset).state);
+              id(test_water_offset_h4).make_call().set_value(0.0f).perform();
+              break;
+          }

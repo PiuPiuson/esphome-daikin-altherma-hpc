@@ -64,7 +64,7 @@ def simulate(master, process):
     reject = len(expected)
     expected += [(6, 233, 5)] + reads  # Refuse the selector and keep standby.
     expected += limits + reads  # Setpoint exceeds the configured upper limit.
-    expected += rpm_limits + reads  # Minimum would exceed the night maximum.
+    expected += rpm_limits[:1] + reads  # Minimum would exceed the night maximum.
     timeout = len(expected)
     expected += [config] + reads  # A missed read must never trigger a blind write.
     overlap = len(expected) + 1
@@ -122,7 +122,7 @@ def simulate(master, process):
     )
 
 
-def main():
+def run_host(config, peer):
     port = Path("/tmp") / f"hpc-{uuid.uuid4().hex}"
     master, slave = pty.openpty()
     try:
@@ -141,7 +141,7 @@ def main():
                     "test_port",
                     str(port),
                     "compile",
-                    str(HERE / "host.yaml"),
+                    str(HERE / config),
                 ],
                 env=env,
                 check=True,
@@ -152,37 +152,35 @@ def main():
                     [binary], env=env, stdout=logs, stderr=logs, cwd=work
                 )
                 try:
-                    simulate(master, process)
+                    peer(master, process)
                 finally:
                     process.terminate()
                     process.wait(timeout=5)
                     logs.seek(0)
                     trace = logs.read().decode(errors="replace")
                     print(trace)
-                assert (
-                    "step=1 room=21.5 target=23.4 mode=3 fan=3 action=3 lock=1" in trace
-                )
-                assert (
-                    "step=4 room=21.5 target=23.4 mode=0 fan=9 action=0 lock=0" in trace
-                )
-                assert (
-                    "step=7 room=21.5 target=23.4 mode=3 fan=9 action=3 lock=0 offset=-1.3 rpm=520"
-                    in trace
-                )
-                assert "Modbus request failed for register 233" in trace
-                assert "Modbus request failed for register 201" in trace
-                assert (
-                    "step=15 room=21.5 target=24.5 mode=2 fan=5 action=2 lock=1"
-                    in trace
-                )
-                assert trace.count("Unexpected controller mode word") == 2
-                assert "Blocked register 231 write" in trace
-                assert "Blocked register 210 write" in trace
-                assert "step=16" not in trace
+                return trace
     finally:
         port.unlink(missing_ok=True)
         os.close(slave)
         os.close(master)
+
+
+def main():
+    trace = run_host("host.yaml", simulate)
+    assert "step=1 room=21.5 target=23.4 mode=3 fan=3 action=3 lock=1" in trace
+    assert "step=4 room=21.5 target=23.4 mode=0 fan=9 action=0 lock=0" in trace
+    assert (
+        "step=7 room=21.5 target=23.4 mode=3 fan=9 action=3 lock=0 offset=-1.3 rpm=520"
+        in trace
+    )
+    assert "Modbus request failed for register 233" in trace
+    assert "Modbus request failed for register 201" in trace
+    assert "step=15 room=21.5 target=24.5 mode=2 fan=5 action=2 lock=1" in trace
+    assert trace.count("Unexpected controller mode word") == 2
+    assert "Blocked register 231 write" in trace
+    assert "Blocked register 210 write" in trace
+    assert "step=16" not in trace
 
 
 if __name__ == "__main__":

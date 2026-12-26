@@ -15,9 +15,13 @@ from esphome.const import (
     UNIT_REVOLUTIONS_PER_MINUTE,
 )
 
+from .extended import CONF_EXTENDED, setup_extended, validate_extended
+
 DEPENDENCIES = ["modbus"]
 AUTO_LOAD = [
     "sensor",
+    "binary_sensor",
+    "text_sensor",
     "switch",
     "number",
     "climate",
@@ -47,6 +51,7 @@ CONFIG_SCHEMA = (
     climate.climate_schema(DaikinAlthermaHPC)
     .extend(
         {
+            cv.Optional(CONF_EXTENDED, default=True): validate_extended,
             # ------------ SENSORS --------------
             cv.Optional(
                 CONF_WATER_TEMPERATURE,
@@ -145,3 +150,5 @@ async def to_code(config):
     cg.add(num.set_parent(var))
     cg.add(num.set_offset(False))
     cg.add(var.set_min_fan_speed_low_night_number(num))
+
+    await setup_extended(var, config[CONF_EXTENDED])

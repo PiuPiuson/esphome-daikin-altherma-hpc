@@ -38,4 +38,6 @@ jobs:
       - run: esphome compile tests/nodemcuv2.yaml
       - name: Simulate the Modbus controller
         if: matrix.esphome == '2026.12.2'
-        run: python tests/test_modbus.py
+        run: |
+          python tests/test_modbus.py
+          python tests/test_extended.py

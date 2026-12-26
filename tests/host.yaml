@@ -1,0 +1,68 @@
+# The test runner supplies a temporary pseudo-terminal. No physical serial port.
+substitutions:
+  test_port: /tmp/hpc-no-serial-device
+
+esphome:
+  name: hpc-host
+  on_boot:
+    priority: -100
+    then:
+      - component.update: coil
+
+host:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [daikin_altherma_hpc]
+
+logger:
+  level: INFO
+
+uart:
+  port: ${test_port}
+  baud_rate: 9600
+
+modbus:
+  send_wait_time: 300ms
+  turnaround_time: 10ms  # Simulated device only.
+
+climate:
+  - platform: daikin_altherma_hpc
+    id: coil
+    name: Thermostat
+    update_interval: never
+    lock_controls:
+      id: panel_lock
+      name: Lock Controls
+    air_temperature_offset:
+      id: offset_control
+      name: Air Temperature Offset
+    min_fan_speed_low_night:
+      id: min_rpm
+      name: Minimum Fan Speed in Low and Quiet
+    on_state:
+      then:
+        - script.execute: next_command
+
+script:
+  - id: next_command
+    then:
+      - lambda: |-
+          auto &x = *id(coil);
+          static int step = 0;
+          ESP_LOGI("test", "step=%d room=%.1f target=%.1f mode=%d fan=%d action=%d lock=%d offset=%.1f rpm=%.0f",
+                   step, x.current_temperature, x.target_temperature, x.mode, x.fan_mode.value(),
+                   x.action, id(panel_lock).state, id(offset_control).state, id(min_rpm).state);
+          switch (step++) {
+            case 0: x.make_call().set_target_temperature(23.4f).perform(); break;
+            case 1: x.make_call().set_fan_mode(climate::CLIMATE_FAN_QUIET).perform(); break;
+            case 2: id(panel_lock).turn_off(); break;
+            case 3: x.make_call().set_mode(climate::CLIMATE_MODE_OFF).perform(); break;
+            case 4: x.make_call().set_mode(climate::CLIMATE_MODE_HEAT).perform(); break;
+            case 5: id(offset_control).make_call().set_value(-1.3f).perform(); break;
+            case 6: id(min_rpm).make_call().set_value(520).perform(); break;
+            case 7: x.make_call().set_mode(climate::CLIMATE_MODE_OFF).perform(); break;
+            case 8: x.make_call().set_mode(climate::CLIMATE_MODE_COOL).perform(); break;
+          }

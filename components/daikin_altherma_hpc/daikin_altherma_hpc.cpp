@@ -1,387 +1,268 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Modified 2026-12-26: use typed Modbus transactions and confirmed device state.
 #include "daikin_altherma_hpc.h"
-
 #include "esphome/core/log.h"
 
-namespace esphome {
-namespace daikin_altherma_hpc {
+#include <array>
+#include <utility>
+
+namespace esphome::daikin_altherma_hpc {
 
 static const char *const TAG = "daikin_altherma_hpc";
+static constexpr std::array POLL_ORDER{
+    Register::AirTemperature,      Register::WaterTemperature,     Register::OutputStatus, Register::FanSpeed,
+    Register::MinFanSpeedLowNight, Register::AirTemperatureOffset, Register::SetPoint,     Register::Config,
+    Register::HeatCoolSelect,
+};
 
-static constexpr uint8_t MODBUS_CMD_READ_REGISTER = 3;
-static constexpr uint8_t MODBUS_CMD_WRITE_REGISTER = 6;
+void DaikinAlthermaHPCSwitch::dump_config() { LOG_SWITCH("", "Lock controls", this); }
 
-/****************** SWITCH *****************/
-void DaikinAlthermaHPCSwitch::dump_config() { LOG_SWITCH(TAG, " Switch", this); }
+void DaikinAlthermaHPCSwitch::write_state(bool state) { this->parent_->set_lock(state); }
 
-void DaikinAlthermaHPCSwitch::write_state(bool state) {
-  this->publish_state(state);
-  this->parent_->toggle_switch(this->id_, state);
-}
-
-/****************** NUMBER *****************/
-void DaikinAlthermaHPCNumber::dump_config() { LOG_NUMBER(TAG, " Number", this); }
+void DaikinAlthermaHPCNumber::dump_config() { LOG_NUMBER("", "Setting", this); }
 
 void DaikinAlthermaHPCNumber::control(float value) {
-  this->publish_state(value);
-  this->parent_->set_number(this->id_, value);
-}
-
-/****************** CLIMATE *****************/
-int16_t DaikinAlthermaHPC::data_to_int16(const std::vector<uint8_t> &data) {
-  if (data.size() != 2) {
-    ESP_LOGW(TAG, "Tried to convert invalid data to unt16");
-    return 0;
-  }
-
-  return ((static_cast<int16_t>(data[0])) << 8) | data[1];
-}
-
-float DaikinAlthermaHPC::data_to_temperature(const std::vector<uint8_t> &data) {
-  return this->data_to_int16(data) * 0.1;
-}
-
-bool DaikinAlthermaHPC::data_to_bool(const std::vector<uint8_t> &data) { return this->data_to_int16(data) == 1; }
-
-int16_t DaikinAlthermaHPC::temperature_to_int16(float temperature) { return temperature * 10; }
-
-uint16_t DaikinAlthermaHPC::generate_config_data() {
-  uint16_t data = 0;
-  if (this->fan_mode.has_value()) {
-    data |= static_cast<uint8_t>(this->climate_fan_mode_to_fan_mode(this->fan_mode.value()));
-  }
-  data |= static_cast<uint16_t>(this->lock_controls_) << 4;
-
-  if (this->standby_) {
-    data |= 0b10000000;
-  }
-  return data;
-}
-
-void DaikinAlthermaHPC::parse_config_data(uint16_t data) {
-  this->standby_ = ((data >> 7) & 0b1);
-  this->lock_controls_ = (data >> 4) & 0b1;
-  this->fan_mode = fan_mode_to_climate_fan_mode(static_cast<FanMode>(data & 0b111));
-
-  if (this->lock_controls_switch_ != nullptr) {
-    this->lock_controls_switch_->publish_state(this->lock_controls_);
-  }
-}
-
-DaikinAlthermaHPC::HeatCoolMode DaikinAlthermaHPC::climate_mode_to_heat_cool_mode(climate::ClimateMode mode) {
-  switch (mode) {
-    case climate::ClimateMode::CLIMATE_MODE_HEAT_COOL:
-      return HeatCoolMode::Auto;
-    case climate::ClimateMode::CLIMATE_MODE_HEAT:
-      return HeatCoolMode::Heat;
-    case climate::ClimateMode::CLIMATE_MODE_COOL:
-      return HeatCoolMode::Cool;
-    default:
-      ESP_LOGW(TAG, "Tried to convert unsupported ClimateMode (%u) to HeatCoolMode", static_cast<int>(mode));
-      return HeatCoolMode::Auto;
-  }
-}
-
-climate::ClimateMode DaikinAlthermaHPC::heat_cool_mode_to_climate_mode(DaikinAlthermaHPC::HeatCoolMode mode) {
-  switch (mode) {
-    case HeatCoolMode::Auto:
-      return climate::ClimateMode::CLIMATE_MODE_HEAT_COOL;
-    case HeatCoolMode::Heat:
-      return climate::ClimateMode::CLIMATE_MODE_HEAT;
-    case HeatCoolMode::Cool:
-      return climate::ClimateMode::CLIMATE_MODE_COOL;
-    default:
-      ESP_LOGW(TAG, "Tried to convert unsupported HeatCoolMode (%u) to ClimateMode", static_cast<int>(mode));
-      return climate::ClimateMode::CLIMATE_MODE_OFF;
-  }
-}
-
-DaikinAlthermaHPC::FanMode DaikinAlthermaHPC::climate_fan_mode_to_fan_mode(climate::ClimateFanMode mode) {
-  switch (mode) {
-    case climate::ClimateFanMode::CLIMATE_FAN_OFF:
-    case climate::ClimateFanMode::CLIMATE_FAN_AUTO:
-      return FanMode::Auto;
-    case climate::ClimateFanMode::CLIMATE_FAN_LOW:
-      return FanMode::Min;
-    case climate::ClimateFanMode::CLIMATE_FAN_QUIET:
-      return FanMode::Night;
-    case climate::ClimateFanMode::CLIMATE_FAN_HIGH:
-      return FanMode::Max;
-    default:
-      ESP_LOGW(TAG, "Tried to convert unsupported ClimateFanMode (%u) to FanMode", static_cast<int>(mode));
-      return FanMode::Auto;
-  }
-}
-
-climate::ClimateFanMode DaikinAlthermaHPC::fan_mode_to_climate_fan_mode(DaikinAlthermaHPC::FanMode mode) {
-  switch (mode) {
-    case FanMode::Auto:
-      return climate::ClimateFanMode::CLIMATE_FAN_AUTO;
-    case FanMode::Min:
-      return climate::ClimateFanMode::CLIMATE_FAN_LOW;
-    case FanMode::Night:
-      return climate::ClimateFanMode::CLIMATE_FAN_QUIET;
-    case FanMode::Max:
-      return climate::ClimateFanMode::CLIMATE_FAN_HIGH;
-    default:
-      ESP_LOGW(TAG, "Tried to convert unsupported FanMode (%u) to ClimateFanMode", static_cast<int>(mode));
-      return climate::ClimateFanMode::CLIMATE_FAN_AUTO;
-  }
-}
-
-void DaikinAlthermaHPC::on_modbus_data(const std::vector<uint8_t> &data) {
-  if (data.size() == 2) {
-    this->process_read_queue(data);
-    this->read_next_queue_item();
-    return;
-  }
-
-  if (data.size() != 4) {
-    return;
-  }
-
-  auto reg = static_cast<Register>(this->data_to_int16({data[0], data[1]}));
-  auto val = this->data_to_int16({data[2], data[3]});
-
-  if (this->modbus_write_map_.count(reg) != 0) {
-    this->modbus_write_map_.erase(reg);
-  }
-
-  this->clear_modbus_read_queue();
-  this->modbus_read_queue_.push(reg);
-
-  this->process_read_queue({data[2], data[3]});
-  this->write_next_queue_item();
-}
-
-void DaikinAlthermaHPC::process_read_queue(const std::vector<uint8_t> &data) {
-  if (this->modbus_read_queue_.empty()) {
-    return;
-  }
-
-  switch (this->modbus_read_queue_.front()) {
-    case Register::WaterTemperature:
-      if (this->water_temperature_sensor_ != nullptr) {
-        this->water_temperature_sensor_->publish_state(this->data_to_temperature(data));
-      }
-      break;
-
-    case Register::AirTemperature:
-      this->current_temperature = this->data_to_temperature(data);
-      break;
-
-    case Register::AirTemperatureOffset:
-      if (this->air_temperature_offset_numer_ != nullptr) {
-        this->air_temperature_offset_numer_->publish_state(this->data_to_temperature(data));
-      }
-      break;
-
-    case Register::OutputStatus:
-      if (((data[1] >> 2) & 1U) == 1) {
-        this->action = climate::ClimateAction::CLIMATE_ACTION_COOLING;
-      } else if (((data[1] >> 3) & 1U) == 1) {
-        this->action = climate::ClimateAction::CLIMATE_ACTION_HEATING;
-      } else {
-        this->action = climate::ClimateAction::CLIMATE_ACTION_IDLE;
-      }
-
-      break;
-
-    case Register::FanSpeed:
-      if (this->fan_speed_sensor_ != nullptr) {
-        this->fan_speed_sensor_->publish_state(this->data_to_int16(data));
-      }
-      break;
-
-    case Register::MinFanSpeedLowNight:
-      if (this->min_fan_speed_low_night_number_ != nullptr) {
-        this->min_fan_speed_low_night_number_->publish_state(this->data_to_int16(data));
-      }
-      break;
-
-    case Register::SetPoint:
-      this->target_temperature = this->data_to_temperature(data);
-      break;
-
-    case Register::Config:
-      this->parse_config_data(this->data_to_int16(data));
-      break;
-
-    case Register::HeatCoolSelect:
-      if (this->standby_) {
-        this->mode = climate::ClimateMode::CLIMATE_MODE_OFF;
-        this->action = climate::ClimateAction::CLIMATE_ACTION_OFF;
-      } else {
-        this->mode = this->heat_cool_mode_to_climate_mode(static_cast<HeatCoolMode>(this->data_to_int16(data)));
-      }
-
-      this->publish_state();
-      break;
-
-    default:
-      break;
-  }
-
-  this->modbus_read_queue_.pop();
-}
-
-void DaikinAlthermaHPC::update() {
-  this->clear_modbus_read_queue();
-
-  if (!this->modbus_write_map_.empty()) {
-    this->write_next_queue_item();
-    return;
-  }
-
-  this->modbus_read_queue_.push(Register::AirTemperature);
-  this->modbus_read_queue_.push(Register::WaterTemperature);
-  this->modbus_read_queue_.push(Register::OutputStatus);
-  this->modbus_read_queue_.push(Register::FanSpeed);
-  this->modbus_read_queue_.push(Register::MinFanSpeedLowNight);
-  this->modbus_read_queue_.push(Register::AirTemperatureOffset);
-  this->modbus_read_queue_.push(Register::SetPoint);
-  this->modbus_read_queue_.push(Register::Config);
-  this->modbus_read_queue_.push(Register::HeatCoolSelect);
-
-  this->read_next_queue_item();
-}
-
-void DaikinAlthermaHPC::read_next_queue_item() {
-  if (this->modbus_read_queue_.empty()) {
-    return;
-  }
-
-  this->send(MODBUS_CMD_READ_REGISTER, static_cast<uint16_t>(this->modbus_read_queue_.front()), 1);
-}
-
-void DaikinAlthermaHPC::write_next_queue_item() {
-  if (this->modbus_write_map_.empty()) {
-    return;
-  }
-
-  auto [reg, value] = *modbus_write_map_.begin();
-  this->modbus_write_int16(reg, value);
-}
-
-void DaikinAlthermaHPC::modbus_write_bool(DaikinAlthermaHPC::Register reg, bool val) {
-  uint8_t data[2] = {0};
-  data[1] = val & 1;
-  this->send(MODBUS_CMD_WRITE_REGISTER, static_cast<uint16_t>(reg), 1, 2, data);
-
-  this->clear_modbus_read_queue();
-}
-
-void DaikinAlthermaHPC::modbus_write_int16(DaikinAlthermaHPC::Register reg, int16_t val) {
-  // ESP_LOGW(TAG, "Writing register %u %u", static_cast<uint16_t>(reg), val);
-  uint8_t data[2] = {0};
-  data[0] = val >> 8;
-  data[1] = val & 0xFF;
-  this->send(MODBUS_CMD_WRITE_REGISTER, static_cast<uint16_t>(reg), 1, 2, data);
-
-  this->clear_modbus_read_queue();
+  if (this->offset_)
+    this->parent_->set_offset(value);
+  else
+    this->parent_->set_min_rpm(value);
 }
 
 climate::ClimateTraits DaikinAlthermaHPC::traits() {
   climate::ClimateTraits traits;
-  traits.set_supported_modes({climate::ClimateMode::CLIMATE_MODE_HEAT_COOL, climate::ClimateMode::CLIMATE_MODE_HEAT,
-                              climate::ClimateMode::CLIMATE_MODE_COOL, climate::ClimateMode::CLIMATE_MODE_OFF});
-  traits.set_supports_two_point_target_temperature(false);
-  traits.set_supports_target_humidity(false);
-  traits.set_supports_current_temperature(true);
-  traits.set_supports_action(true);
-  traits.set_supported_fan_modes({
-      climate::ClimateFanMode::CLIMATE_FAN_AUTO,
-      climate::ClimateFanMode::CLIMATE_FAN_HIGH,
-      climate::ClimateFanMode::CLIMATE_FAN_LOW,
-      climate::ClimateFanMode::CLIMATE_FAN_QUIET,
-  });
+  traits.set_supported_modes({climate::CLIMATE_MODE_OFF, climate::CLIMATE_MODE_HEAT_COOL, climate::CLIMATE_MODE_HEAT,
+                              climate::CLIMATE_MODE_COOL});
+  traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE | climate::CLIMATE_SUPPORTS_ACTION);
+  traits.set_supported_fan_modes(
+      {climate::CLIMATE_FAN_AUTO, climate::CLIMATE_FAN_LOW, climate::CLIMATE_FAN_HIGH, climate::CLIMATE_FAN_QUIET});
+  traits.set_visual_min_temperature(16);
+  traits.set_visual_max_temperature(28);
+  traits.set_visual_target_temperature_step(0.1f);
+  traits.set_visual_current_temperature_step(0.5f);
   return traits;
 }
 
-void DaikinAlthermaHPC::setup() {
-  this->set_visual_max_temperature_override(28);
-  this->set_visual_min_temperature_override(16);
-  this->set_visual_temperature_step_override(0.1, 0.5);
-  this->action = climate::ClimateAction::CLIMATE_ACTION_IDLE;
-}
-
 void DaikinAlthermaHPC::control(const climate::ClimateCall &call) {
-  this->fan_mode = call.get_fan_mode();
-
-  if (call.get_mode().has_value()) {
-    this->mode = call.get_mode().value();
-    this->standby_ = this->mode == climate::ClimateMode::CLIMATE_MODE_OFF;
+  if (auto mode = call.get_mode()) {
+    switch (*mode) {
+      case climate::CLIMATE_MODE_OFF:
+        this->changes_.turn_off();
+        break;
+      case climate::CLIMATE_MODE_HEAT:
+        this->changes_.set_mode(HeatCoolMode::Heat);
+        break;
+      case climate::CLIMATE_MODE_COOL:
+        this->changes_.set_mode(HeatCoolMode::Cool);
+        break;
+      case climate::CLIMATE_MODE_HEAT_COOL:
+        this->changes_.set_mode(HeatCoolMode::Auto);
+        break;
+      default:
+        break;
+    }
   }
-
-  if (call.get_target_temperature().has_value()) {
-    this->target_temperature = call.get_target_temperature().value();
+  if (auto fan = call.get_fan_mode()) {
+    switch (*fan) {
+      case climate::CLIMATE_FAN_AUTO:
+        this->changes_.config.set_fan(FanMode::Auto);
+        break;
+      case climate::CLIMATE_FAN_LOW:
+        this->changes_.config.set_fan(FanMode::Min);
+        break;
+      case climate::CLIMATE_FAN_HIGH:
+        this->changes_.config.set_fan(FanMode::Max);
+        break;
+      case climate::CLIMATE_FAN_QUIET:
+        this->changes_.config.set_fan(FanMode::Night);
+        break;
+      default:
+        break;
+    }
   }
-
-  this->publish_state();
-  this->write_state();
+  if (auto target = call.get_target_temperature(); target && std::isfinite(*target))
+    this->changes_.setpoint = encode_temperature(*target);
+  this->next_();
 }
 
-void DaikinAlthermaHPC::write_state() {
-  this->clear_modbus_read_queue();
-
-  if (this->mode != climate::ClimateMode::CLIMATE_MODE_OFF) {
-    auto daikin_mode = this->climate_mode_to_heat_cool_mode(this->mode);
-    this->modbus_write_map_[Register::HeatCoolSelect] = static_cast<uint16_t>(daikin_mode);
-  }
-
-  auto config_data = this->generate_config_data();
-  this->modbus_write_map_[Register::Config] = config_data;
-
-  this->modbus_write_map_[Register::SetPoint] = this->temperature_to_int16(this->target_temperature);
-
-  this->write_next_queue_item();
+void DaikinAlthermaHPC::set_lock(bool state) {
+  this->changes_.config.set_lock(state);
+  this->next_();
 }
 
-void DaikinAlthermaHPC::toggle_switch(const std::string &id, bool state) {
-  if (id == "lock_controls") {
-    this->lock_controls_ = state;
-    this->write_state();
-  }
+void DaikinAlthermaHPC::set_offset(float value) {
+  this->changes_.offset = encode_temperature(value);
+  this->next_();
 }
 
-// make it so that writeInt and writeBool actually push into the queue.
-// The queue should be a map, we iterate through it and send all values
-
-void DaikinAlthermaHPC::set_number(const std::string &id, float value) {
-  if (id == "air_temperature_offset") {
-    this->modbus_write_map_[Register::AirTemperatureOffset] = this->temperature_to_int16(value);
-  }
-
-  else if (id == "min_fan_speed_low_night") {
-    this->modbus_write_map_[Register::MinFanSpeedLowNight] = value;
-  }
+void DaikinAlthermaHPC::set_min_rpm(float value) {
+  this->changes_.min_rpm = static_cast<uint16_t>(std::lround(value));
+  this->next_();
 }
 
-void DaikinAlthermaHPC::press_button(const std::string &id) {
-  if (id == "reset_filter_hours") {
-    // this->modbus_write_int16(Register::MultifunctionSettings, 1);
-  }
-}
-
-void DaikinAlthermaHPC::set_select(const std::string &id, const std::string &option) {
-  if (id == "filter_alarm_interval") {
-    // auto index = this->filter_alarm_interval_select_->index_of(option);
-    // if (index.has_value()) {
-    //  this->modbus_write_int16(Register::FilterAlarmTimer, index.value());
-    // }
+void DaikinAlthermaHPC::update() {
+  if (this->operation_ == Operation::IDLE) {
+    this->poll_index_ = 0;
+    this->next_();
   }
 }
 
-void DaikinAlthermaHPC::clear_modbus_read_queue() {
-  while (!this->modbus_read_queue_.empty()) {
-    this->modbus_read_queue_.pop();
+// Keep one request outstanding. Commands can arrive during a poll or a write.
+// Always start a fresh read-back after changes, never publish an assumed write.
+void DaikinAlthermaHPC::next_() {
+  if (this->operation_ != Operation::IDLE) return;
+  if (auto command = this->changes_.take_write()) {
+    this->write_(*command);
+  } else if (this->changes_.config.pending()) {
+    this->active_config_ = std::exchange(this->changes_.config, ConfigChanges{});
+    this->read_(Register::Config, Operation::READ_CONFIG);
+  } else if (this->poll_index_ < POLL_ORDER.size()) {
+    this->read_(POLL_ORDER[this->poll_index_++], Operation::POLL);
   }
+}
+
+void DaikinAlthermaHPC::read_(Register reg, Operation operation) {
+  this->operation_ = operation;
+  this->active_register_ = reg;
+  if (!this->read_holding_registers(static_cast<uint16_t>(reg), 1)) this->fail_();
+}
+
+void DaikinAlthermaHPC::write_(Write command) {
+  this->operation_ = Operation::WRITE;
+  this->active_register_ = command.reg;
+  this->expected_echo_ = command.value;
+  this->poll_index_ = 0;
+  if (!this->write_single_register(static_cast<uint16_t>(command.reg), command.value)) this->fail_();
+}
+
+void DaikinAlthermaHPC::on_read_holding_registers(uint16_t address, std::span<const uint16_t> values,
+                                                  modbus::ResponseStatus status) {
+  if (!modbus::succeeded(status) || values.size() != 1 || address != static_cast<uint16_t>(this->active_register_)) {
+    this->fail_();
+    return;
+  }
+  if (this->operation_ == Operation::READ_CONFIG) {
+    const auto updated = this->active_config_.apply(values[0]);
+    if (updated != values[0]) {
+      this->write_({Register::Config, updated});
+      return;
+    }
+    this->poll_index_ = 0;
+  } else if (this->operation_ == Operation::POLL) {
+    this->apply_read_(this->active_register_, values[0]);
+    if (this->poll_index_ == POLL_ORDER.size()) {
+      this->status_clear_warning();
+      this->publish_state();
+    }
+  }
+  this->operation_ = Operation::IDLE;
+  this->next_();
+}
+
+void DaikinAlthermaHPC::on_write_single_register(uint16_t address, uint16_t value, modbus::ResponseStatus status) {
+  if (!modbus::succeeded(status) || this->operation_ != Operation::WRITE ||
+      address != static_cast<uint16_t>(this->active_register_) || value != this->expected_echo_) {
+    this->fail_();
+    return;
+  }
+  this->operation_ = Operation::IDLE;
+  this->next_();
+}
+
+void DaikinAlthermaHPC::apply_read_(Register reg, uint16_t word) {
+  switch (reg) {
+    case Register::AirTemperature:
+      this->current_temperature = decode_temperature(word);
+      break;
+    case Register::WaterTemperature:
+      this->water_temperature_sensor_->publish_state(decode_temperature(word));
+      break;
+    case Register::OutputStatus:
+      if (word & (1U << 2))
+        this->action = climate::CLIMATE_ACTION_COOLING;
+      else if (word & (1U << 3))
+        this->action = climate::CLIMATE_ACTION_HEATING;
+      else
+        this->action = climate::CLIMATE_ACTION_IDLE;
+      break;
+    case Register::FanSpeed:
+      this->fan_speed_sensor_->publish_state(word);
+      break;
+    case Register::MinFanSpeedLowNight:
+      this->min_fan_speed_low_night_number_->publish_state(word);
+      break;
+    case Register::AirTemperatureOffset:
+      this->air_temperature_offset_number_->publish_state(decode_temperature(word));
+      break;
+    case Register::SetPoint:
+      this->target_temperature = decode_temperature(word);
+      break;
+    case Register::Config:
+      this->standby_ = (word & ConfigChanges::STANDBY) != 0;
+      this->lock_controls_switch_->publish_state((word & ConfigChanges::LOCK) != 0);
+      switch (static_cast<FanMode>(word & ConfigChanges::FAN)) {
+        case FanMode::Min:
+          this->fan_mode = climate::CLIMATE_FAN_LOW;
+          break;
+        case FanMode::Night:
+          this->fan_mode = climate::CLIMATE_FAN_QUIET;
+          break;
+        case FanMode::Max:
+          this->fan_mode = climate::CLIMATE_FAN_HIGH;
+          break;
+        default:
+          this->fan_mode = climate::CLIMATE_FAN_AUTO;
+          break;
+      }
+      break;
+    case Register::HeatCoolSelect:
+      if (this->standby_) {
+        this->mode = climate::CLIMATE_MODE_OFF;
+        this->action = climate::CLIMATE_ACTION_OFF;
+      } else {
+        switch (static_cast<HeatCoolMode>(word)) {
+          case HeatCoolMode::Auto:
+            this->mode = climate::CLIMATE_MODE_HEAT_COOL;
+            break;
+          case HeatCoolMode::Heat:
+            this->mode = climate::CLIMATE_MODE_HEAT;
+            break;
+          case HeatCoolMode::Cool:
+            this->mode = climate::CLIMATE_MODE_COOL;
+            break;
+          default:
+            ESP_LOGW(TAG, "Unrecognized mode: %u", word);
+            this->mode = climate::CLIMATE_MODE_OFF;
+            this->action = climate::CLIMATE_ACTION_OFF;
+        }
+      }
+      break;
+  }
+}
+
+// A failed selector write must not be followed by a wake-up. Never replay a
+// half-completed command after a disconnect. Resume polling at the next interval.
+void DaikinAlthermaHPC::fail_() {
+  ESP_LOGW(TAG, "Modbus request failed for register %u", static_cast<unsigned>(this->active_register_));
+  this->changes_ = {};
+  this->operation_ = Operation::IDLE;
+  this->poll_index_ = POLL_ORDER.size();
+  this->status_set_warning();
+}
+
+bool DaikinAlthermaHPC::on_no_response(std::span<const uint8_t>) {
+  this->fail_();
+  return false;
+}
+
+void DaikinAlthermaHPC::on_not_sent(std::span<const uint8_t>) { this->fail_(); }
+
+void DaikinAlthermaHPC::on_custom_response(std::span<const uint8_t>, std::span<const uint8_t>, modbus::ResponseStatus) {
+  this->fail_();
 }
 
 void DaikinAlthermaHPC::dump_config() {
-  ESP_LOGCONFIG(TAG, "DaikinAlthermaHPC:");
-  ESP_LOGCONFIG(TAG, "  Address: 0x%02X", this->address_);
-  LOG_CLIMATE(TAG, " Climate", this);
+  LOG_CLIMATE("", "Daikin Altherma HPC", this);
+  ESP_LOGCONFIG(TAG, "  Modbus address: 0x%02X", this->address_);
 }
 
-}  // namespace daikin_altherma_hpc
-}  // namespace esphome
+}  // namespace esphome::daikin_altherma_hpc

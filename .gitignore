@@ -1,0 +1,9 @@
+.esphome/
+.venv*/
+__pycache__/
+*.pyc
+secrets.yaml
+*.bin
+*.elf
+.DS_Store
+.ruff_cache/
